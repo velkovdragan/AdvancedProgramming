@@ -8,6 +8,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.util.*;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 class InvalidBookingException extends Exception {
@@ -288,6 +289,34 @@ class Meeting extends Booking {
     }
 }
 
+class TimeSlot {
+    private final LocalTime from;
+    private final LocalTime to;
+
+    public TimeSlot(LocalTime from, LocalTime to) {
+        this.from = from;
+        this.to = to;
+    }
+
+    public LocalTime getFrom() {
+        return from;
+    }
+
+    public LocalTime getTo() {
+        return to;
+    }
+
+    public Duration getDuration() {
+        return Duration.between(from, to);
+    }
+
+    @Override
+    public String toString() {
+        return String.format("%s-%s (%s)",
+                from.format(Booking.TIME), to.format(Booking.TIME), Booking.formatDuration(getDuration()));
+    }
+}
+
 class BookingSystem {
     // TODO: листа од резервации, бројачи / list of bookings, counters
     private final List<Booking>bookings=new ArrayList<>();
@@ -453,6 +482,121 @@ class BookingSystem {
                 + Booking.formatDuration(busiest.getValue()));
         printWriter.flush();
     }
+
+    public List<TimeSlot> getFreeSlots(String room, LocalDate date) throws RoomNotFoundException {
+        if (bookings.stream().noneMatch(b -> b.getRoom().equals(room))) {
+            throw new RoomNotFoundException(room);
+        }
+
+        List<Booking> onThatDay = bookings.stream()
+                .filter(b -> b.getRoom().equals(room) && b.getDate().equals(date))
+                .sorted(Comparator.comparing(Booking::getBlockedFrom))
+                .collect(Collectors.toList());
+
+        List<TimeSlot> slots = new ArrayList<>();
+        LocalTime cursor = Booking.WORK_START;   // free from this moment, as far as we know
+
+        for (Booking booking : onThatDay) {
+            LocalTime busyFrom = booking.getBlockedFrom().toLocalTime();
+            LocalTime busyTo = booking.getBlockedTo().toLocalTime();
+
+            // a buffer can reach past 20:00
+            if (busyFrom.isAfter(Booking.WORK_END)) {
+                busyFrom = Booking.WORK_END;
+            }
+            if (busyFrom.isAfter(cursor)) {
+                slots.add(new TimeSlot(cursor, busyFrom));
+            }
+            if (busyTo.isAfter(cursor)) {
+                cursor = busyTo;
+            }
+        }
+
+        if (cursor.isBefore(Booking.WORK_END)) {
+            slots.add(new TimeSlot(cursor, Booking.WORK_END));
+        }
+        return slots;
+    }
+
+    public void printFreeSlots(OutputStream os, String room, LocalDate date) throws RoomNotFoundException {
+        List<TimeSlot> slots = getFreeSlots(room, date);
+        PrintWriter printWriter = new PrintWriter(os);
+
+        if (slots.isEmpty()) {
+            printWriter.println("No free slots");
+        }
+        Duration total = Duration.ZERO;
+        for (TimeSlot slot : slots) {
+            printWriter.println(slot);
+            total = total.plus(slot.getDuration());
+        }
+        printWriter.println("Total free: " + Booking.formatDuration(total));
+        printWriter.flush();
+    }
+
+    public Optional<LocalDateTime> findFirstFit(String room, LocalDateTime from, Duration length)
+            throws RoomNotFoundException {
+        if (length == null || length.isZero() || length.isNegative()) {
+            throw new IllegalArgumentException("Length must be positive");
+        }
+
+        for (int i = 0; i < 7; i++) {
+            LocalDate date = from.toLocalDate().plusDays(i);
+            for (TimeSlot slot : getFreeSlots(room, date)) {
+                LocalTime start = slot.getFrom();
+
+                // on the first day nothing may start before `from`
+                if (i == 0 && start.isBefore(from.toLocalTime())) {
+                    start = from.toLocalTime();
+                }
+                if (start.isBefore(slot.getTo())
+                        && Duration.between(start, slot.getTo()).compareTo(length) >= 0) {
+                    return Optional.of(date.atTime(start));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    public void printRoomReport(OutputStream os) {
+        PrintWriter printWriter = new PrintWriter(os);
+        if (bookings.isEmpty()) {
+            printWriter.println("No bookings");
+            printWriter.flush();
+            return;
+        }
+
+        Map<String, List<Booking>> byRoom = bookings.stream()
+                .collect(Collectors.groupingBy(Booking::getRoom, TreeMap::new, Collectors.toList()));
+
+        byRoom.forEach((room, list) -> {
+            Duration total = list.stream()
+                    .map(Booking::getDuration)
+                    .reduce(Duration.ZERO, Duration::plus);
+            long days = list.stream().map(Booking::getDate).distinct().count();
+            double average = (double) total.toMinutes() / list.size();
+            long workDayMinutes = Duration.between(Booking.WORK_START, Booking.WORK_END).toMinutes();
+            double utilization = 100.0 * total.toMinutes() / (days * workDayMinutes);
+            LocalDateTime first = list.stream().map(Booking::getStart).min(Comparator.naturalOrder()).get();
+            LocalDateTime last = list.stream().map(Booking::getEnd).max(Comparator.naturalOrder()).get();
+
+            printWriter.printf(Locale.US,
+                    "%-6s bookings: %d, total: %s, avg: %.2f min, days: %d, utilization: %.2f%%, first: %s, last: %s%n",
+                    room, list.size(), Booking.formatDuration(total), average, days, utilization,
+                    first.format(Booking.DATE_TIME), last.format(Booking.DATE_TIME));
+        });
+        printWriter.flush();
+    }
+
+    public List<Booking> filter(Predicate<? super Booking> condition) {
+        if (condition == null) {
+            throw new IllegalArgumentException("Condition must not be null");
+        }
+        return bookings.stream()
+                .filter(condition)
+                .sorted()
+                .collect(Collectors.toList());
+    }
 }
 
 public class BookingSystemTest {
@@ -493,9 +637,67 @@ public class BookingSystemTest {
                 case "STATS":
                     system.printStatistics(System.out);
                     break;
+                case "FREE":
+                    try {
+                        system.printFreeSlots(System.out, parts[1], LocalDate.parse(parts[2], Booking.DATE));
+                    } catch (RoomNotFoundException e) {
+                        System.out.println(e.getMessage());
+                    }
+                    break;
+                case "FIRST_FIT":
+                    try {
+                        LocalDateTime from = LocalDateTime.parse(parts[2] + " " + parts[3], Booking.DATE_TIME);
+                        Optional<LocalDateTime> fit =
+                                system.findFirstFit(parts[1], from, Duration.parse(parts[4]));
+                        System.out.println(fit
+                                .map(t -> "First fit: " + t.format(Booking.DATE_TIME) + " (" + t.getDayOfWeek() + ")")
+                                .orElse("No free slot"));
+                    } catch (RoomNotFoundException | IllegalArgumentException e) {
+                        System.out.println(e.getMessage());
+                    }
+                    break;
+                case "REPORT":
+                    system.printRoomReport(System.out);
+                    break;
+                case "FILTER_BETWEEN": {
+                    LocalDate first = LocalDate.parse(parts[1], Booking.DATE);
+                    LocalDate last = LocalDate.parse(parts[2], Booking.DATE);
+                    printList(system.filter(b -> !b.getDate().isBefore(first) && !b.getDate().isAfter(last)));
+                    break;
+                }
+                case "FILTER_LONGER": {
+                    Duration limit = Duration.parse(parts[1]);
+                    printList(system.filter(b -> b.getDuration().compareTo(limit) > 0));
+                    break;
+                }
+                case "FILTER_WEEKDAY": {
+                    DayOfWeek day = DayOfWeek.valueOf(parts[1]);
+                    printList(system.filter(b -> b.getDate().getDayOfWeek() == day));
+                    break;
+                }
+                case "FILTER_AFTER": {
+                    LocalTime time = LocalTime.parse(parts[1], Booking.TIME);
+                    printList(system.filter(b -> !b.getStart().toLocalTime().isBefore(time)));
+                    break;
+                }
+                case "FILTER_NULL":
+                    try {
+                        system.filter(null);
+                    } catch (IllegalArgumentException e) {
+                        System.out.println(e.getMessage());
+                    }
+                    break;
                 default:
                     System.out.println("Unknown command");
             }
+        }
+    }
+
+    private static void printList(List<Booking> list) {
+        if (list.isEmpty()) {
+            System.out.println("No bookings");
+        } else {
+            list.forEach(System.out::println);
         }
     }
 }
